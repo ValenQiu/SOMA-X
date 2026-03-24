@@ -32,6 +32,7 @@ import smplx
 import imageio.v2 as imageio
 from PIL import Image, ImageDraw, ImageFont
 from smplx.lbs import vertices2joints
+from scipy.spatial import cKDTree
 
 repo_root = Path(__file__).resolve().parents[1]
 if str(repo_root) not in sys.path:
@@ -139,6 +140,110 @@ def fk_world_rotations(
     return world
 
 
+def fk_world_positions(
+    soma_bvh_rot: torch.Tensor,     # (T, J, 3, 3) absolute-local BVH rotations (raw, NOT rot_rel)
+    offsets_m: np.ndarray,          # (J, 3) T-pose bone offsets in METRES
+    parent_ids: List[int],          # length J, root self-maps (parent_ids[0] == 0)
+    root_trans_m: np.ndarray,       # (T, 3) root (Hips) world translation in METRES
+) -> np.ndarray:
+    """Compute world-space joint positions via forward kinematics.
+
+    Uses the raw BVH absolute-local rotations (NOT the T-pose-relative rot_rel) so
+    that the accumulated world rotation correctly orients each bone offset vector.
+
+    world_rot[root] = bvh_rot[root]
+    world_rot[j]    = world_rot[parent[j]] @ bvh_rot[j]
+    world_pos[j]    = world_pos[parent[j]] + world_rot[parent[j]] @ offset[j]
+    """
+    T, J = soma_bvh_rot.shape[:2]
+    bvh_np = soma_bvh_rot.cpu().numpy()      # (T, J, 3, 3)
+
+    # Accumulate world rotations via standard BVH FK
+    R_world = bvh_np.copy()
+    for j in range(1, J):
+        p = parent_ids[j]
+        R_world[:, j] = R_world[:, p] @ bvh_np[:, j]
+
+    world_pos = np.zeros((T, J, 3), dtype=np.float32)
+    world_pos[:, 0] = root_trans_m.astype(np.float32)
+    off = offsets_m.astype(np.float32)                   # (J, 3)
+    for j in range(1, J):
+        p = parent_ids[j]
+        world_pos[:, j] = world_pos[:, p] + np.einsum("tij,j->ti", R_world[:, p], off[j])
+    return world_pos  # (T, J, 3)
+
+
+def compute_per_frame_errors(
+    soma_joint_pos: np.ndarray,    # (T, J_soma, 3)  FK world positions, metres
+    soma_joint_names: List[str],   # length J_soma, starting from "Hips"
+    smpl_joint_pos: np.ndarray,    # (T, 24, 3)  SMPL regressed joints, metres
+) -> Dict[str, np.ndarray]:
+    """Compute per-frame positional errors between corresponding SOMA / SMPL joints.
+
+    Returns
+    -------
+    mpjpe_mm          (T,)     mean per-joint error over all 22 mapped joints [mm]
+    root_err_mm       (T,)     pelvis/Hips position error [mm]
+    pelvis_height_err_mm (T,)  |SOMA_hips_Y − SMPL_pelvis_Y| [mm]
+    joint_errors_mm   (T, 24)  per-SMPL-joint error (0 for unmapped joints) [mm]
+    """
+    name_to_idx = {n: i for i, n in enumerate(soma_joint_names)}
+    T = soma_joint_pos.shape[0]
+    joint_errors = np.zeros((T, 24), dtype=np.float32)
+    mapped: List[int] = []
+
+    for smpl_idx, smpl_name in enumerate(SMPL_KINEMATIC_JOINTS):
+        soma_name = SOMA_TO_SMPL_BODY.get(smpl_name)
+        if soma_name is None:
+            continue
+        soma_idx = name_to_idx.get(soma_name)
+        if soma_idx is None:
+            continue
+        diff = soma_joint_pos[:, soma_idx] - smpl_joint_pos[:, smpl_idx]   # (T, 3)
+        joint_errors[:, smpl_idx] = np.linalg.norm(diff, axis=-1) * 1000.0  # mm
+        mapped.append(smpl_idx)
+
+    mpjpe = joint_errors[:, mapped].mean(axis=-1) if mapped else np.zeros(T, dtype=np.float32)
+    root_err = joint_errors[:, 0]
+    pelvis_height_err = np.abs(
+        soma_joint_pos[:, 0, 1] - smpl_joint_pos[:, 0, 1]
+    ) * 1000.0  # mm
+
+    return {
+        "mpjpe_mm":           mpjpe,
+        "root_err_mm":        root_err,
+        "pelvis_height_err_mm": pelvis_height_err,
+        "joint_errors_mm":    joint_errors,
+    }
+
+
+def compute_chamfer_distance(
+    soma_verts: np.ndarray,     # (T, V_soma, 3) in metres
+    smpl_verts: np.ndarray,     # (T, V_smpl, 3) in metres
+    soma_root_pos: np.ndarray,  # (T, 3) SOMA Hips world position
+    smpl_root_pos: np.ndarray,  # (T, 3) SMPL Pelvis world position
+) -> np.ndarray:                # (T,) chamfer distance in mm
+    """Per-frame bidirectional Chamfer distance after root alignment.
+
+    Root-aligns SOMA mesh to SMPL root so that we measure *pose* error
+    without translational bias.  Uses scipy cKDTree for fast NN queries.
+    """
+    T = len(soma_verts)
+    chamfer = np.zeros(T, dtype=np.float32)
+    root_offset = smpl_root_pos - soma_root_pos          # (T, 3)
+    for t in range(T):
+        sv = soma_verts[t] + root_offset[t]              # align SOMA to SMPL root
+        mv = smpl_verts[t]
+        # SOMA → SMPL: for each SOMA vertex, nearest SMPL vertex
+        tree_smpl = cKDTree(mv)
+        d_s2m, _ = tree_smpl.query(sv, workers=-1)
+        # SMPL → SOMA: for each SMPL vertex, nearest SOMA vertex
+        tree_soma = cKDTree(sv)
+        d_m2s, _ = tree_soma.query(mv, workers=-1)
+        chamfer[t] = (d_s2m.mean() + d_m2s.mean()) * 0.5 * 1000.0  # mm
+    return chamfer
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Convert SOMA BVH motion to SMPL params.")
     parser.add_argument("--input-bvh", required=True, help="Path to a BONES-SEED SOMA BVH file.")
@@ -150,7 +255,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--shape-mode",
         choices=("proportional", "uniform"),
-        default="proportional",
+        default="uniform",
         help="How to infer the source SOMA shape file.",
     )
     parser.add_argument(
@@ -443,7 +548,22 @@ def infer_shape_path(input_bvh: Path, shape_mode: str, explicit: Optional[str]) 
     if explicit is not None:
         return Path(explicit)
 
-    dataset_root = input_bvh.parent.parent if input_bvh.parent.name.isdigit() else input_bvh.parent
+    # Walk up from the BVH file to find the dataset root that contains "soma_shapes/".
+    # Handles both flat layouts (bonex-seed/{date}/file.bvh) and nested layouts
+    # (bonex-seed/bvh/{date}/file.bvh or bonex-seed/soma_uniform/bvh/{date}/file.bvh).
+    candidate = input_bvh.parent
+    dataset_root = None
+    for _ in range(5):  # search at most 5 levels up
+        if (candidate / "soma_shapes").is_dir():
+            dataset_root = candidate
+            break
+        candidate = candidate.parent
+    if dataset_root is None:
+        raise FileNotFoundError(
+            f"Could not locate 'soma_shapes/' directory starting from '{input_bvh}'. "
+            "Pass --source-shape explicitly."
+        )
+
     shape_root = dataset_root / "soma_shapes"
     if shape_mode == "uniform":
         return shape_root / "soma_base_fit_mhr_params.npz"
@@ -612,11 +732,13 @@ def build_smpl_motion(
         transl = hips_translation
 
     return {
-        "global_orient": global_orient,
-        "body_pose": body_pose,
+        "global_orient":     global_orient,
+        "body_pose":         body_pose,
         "global_orient_mat": global_orient_mat,
-        "body_pose_mat": body_pose_mat,
-        "transl": transl,
+        "body_pose_mat":     body_pose_mat,
+        "transl":            transl,
+        # Expose SOMA world rotations so callers can derive FK joint positions.
+        "soma_world_rot":    soma_world,   # (T, J_soma, 3, 3)
     }
 
 
@@ -854,6 +976,238 @@ def _make_ground_plane_pyrender_mesh(pyrender_mod, y_level: float,
         color_0=colors, material=material, mode=4,
     )
     return pyrender_mod.Mesh(primitives=[prim])
+
+
+def _label_overlay_view(
+    img: np.ndarray, view_name: str, mpjpe_mm: float
+) -> np.ndarray:
+    """Stamp view name + current MPJPE value onto an overlay frame (transparent bg)."""
+    pil_img = Image.fromarray(img)
+    overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = load_label_font(18)
+    text = f"{view_name}  |  MPJPE: {mpjpe_mm:.1f} mm"
+    x, y = 8, 6
+    draw.text((x + 1, y + 1), text, fill=(255, 255, 255, 180), font=font)
+    draw.text((x, y), text, fill=(30, 30, 30, 230), font=font)
+    return np.array(Image.alpha_composite(pil_img.convert("RGBA"), overlay).convert("RGB"))
+
+
+def _draw_error_chart(
+    error_sequences: Dict[str, np.ndarray],
+    current_frame: int,
+    width: int,
+    height: int,
+    colors: Optional[Dict[str, Tuple[int, int, int]]] = None,
+    model_legend: Optional[List[Tuple[str, Tuple[int, int, int]]]] = None,
+) -> np.ndarray:
+    """Draw a multi-series error time-chart using PIL.  Returns (height, width, 3) uint8.
+
+    Args:
+        model_legend: optional list of (label, rgb_color) to show as a mesh-color legend
+                      at the top of the panel, e.g. [("SOMA", (250,166,38)), ("SMPL", (38,89,242))]
+    """
+    palette = [(220, 60, 60), (60, 120, 220), (60, 180, 60), (180, 60, 180)]
+    if colors is None:
+        colors = {k: palette[i % len(palette)] for i, k in enumerate(error_sequences)}
+
+    img = Image.new("RGB", (width, height), color=(240, 240, 240))
+    draw = ImageDraw.Draw(img)
+
+    font = load_label_font(11)
+    font_title = load_label_font(13)
+
+    # ── Model legend block (top of panel) ──────────────────────────────────
+    model_legend_h = 0
+    if model_legend:
+        model_legend_h = 12 + len(model_legend) * 22 + 8  # top-padding + rows + bottom-margin
+        draw.rectangle([0, 0, width, model_legend_h], fill=(248, 248, 248))
+        draw.text((8, 5), "Mesh Legend", fill=(60, 60, 60), font=font_title)
+        for idx, (name, col) in enumerate(model_legend):
+            row_y = 20 + idx * 22
+            # Filled square swatch
+            draw.rectangle([10, row_y, 26, row_y + 14], fill=col, outline=(100, 100, 100))
+            draw.text((32, row_y + 1), name, fill=(30, 30, 30), font=font_title)
+        # Divider
+        draw.line([(0, model_legend_h - 2), (width, model_legend_h - 2)], fill=(200, 200, 200), width=1)
+
+    pad_l, pad_r = 52, 12
+    pad_t = model_legend_h + 14
+    pad_b = 26
+    cx0, cy0 = pad_l, pad_t
+    cx1, cy1 = width - pad_r, height - pad_b
+    cw, ch = cx1 - cx0, max(cy1 - cy0, 10)
+
+    draw.rectangle([cx0, cy0, cx1, cy1], fill=(255, 255, 255), outline=(180, 180, 180))
+
+    all_vals = np.concatenate([v for v in error_sequences.values()])
+    y_max = max(float(np.percentile(all_vals, 98)), 1.0)
+    y_max = math.ceil(y_max / 10) * 10  # round up to nearest 10 mm
+
+    T = max(len(v) for v in error_sequences.values())
+
+    def to_xy(t: int, val: float) -> Tuple[int, int]:
+        x = cx0 + int(t / max(T - 1, 1) * cw)
+        y = cy1 - int(val / y_max * ch)
+        return x, max(cy0, min(cy1, y))
+
+    # Y-axis grid + labels
+    n_ticks = min(5, int(y_max // 10))
+    tick_step = max(10, int(y_max // max(n_ticks, 1)))
+    for mm in range(0, int(y_max) + 1, tick_step):
+        _, ty = to_xy(0, mm)
+        draw.line([(cx0, ty), (cx1, ty)], fill=(210, 210, 210), width=1)
+        draw.text((2, ty - 7), f"{mm}", fill=(100, 100, 100), font=font)
+
+    # Each error series
+    legend_y = cy0 + 2
+    for label, vals in error_sequences.items():
+        col = colors[label]
+        pts = [to_xy(t, float(vals[t])) for t in range(len(vals))]
+        for i in range(len(pts) - 1):
+            draw.line([pts[i], pts[i + 1]], fill=col, width=2)
+        if current_frame < len(vals):
+            cx_, cy_ = pts[current_frame]
+            draw.ellipse([cx_ - 4, cy_ - 4, cx_ + 4, cy_ + 4], fill=col)
+            draw.text((cx_ + 6, cy_ - 8), f"{vals[current_frame]:.1f}", fill=col, font=font)
+        # Error legend swatch
+        draw.rectangle([cx0 + 4, legend_y, cx0 + 16, legend_y + 10], fill=col)
+        draw.text((cx0 + 20, legend_y - 1), label, fill=(60, 60, 60), font=font)
+        legend_y += 14
+
+    # Current-frame vertical marker
+    if 0 <= current_frame < T:
+        fx, _ = to_xy(current_frame, 0)
+        draw.line([(fx, cy0), (fx, cy1)], fill=(120, 120, 120), width=1)
+
+    # X-axis labels
+    draw.text((cx0, cy1 + 3), "0", fill=(100, 100, 100), font=font)
+    draw.text((cx1 - 14, cy1 + 3), f"{T}", fill=(100, 100, 100), font=font)
+    draw.text((width // 2 - 40, cy1 + 3), "Joint Pos Err (mm)", fill=(80, 80, 80), font=font)
+
+    return np.array(img)
+
+
+def render_overlay_video(
+    out_path: Path,
+    soma_vertices: np.ndarray,   # (T, V_soma, 3) metres
+    soma_faces: np.ndarray,
+    smpl_vertices: np.ndarray,   # (T, V_smpl, 3) metres
+    smpl_faces: np.ndarray,
+    *,
+    error_metrics: Dict[str, np.ndarray],
+    soma_alpha: float = 0.65,
+    smpl_alpha: float = 0.65,
+    image_size: int = 640,
+    fps: int = 30,
+) -> None:
+    """Render a 3-view overlay video: SOMA (orange) + SMPL (blue) in the same scene.
+
+    Both meshes share the same coordinate frame (centred on SOMA frame-0 centroid).
+    Each mesh is rendered separately on a white background and composited with
+    per-pixel alpha blending:
+      - Only SOMA pixel  →  soma_alpha × soma  + (1-soma_alpha) × white
+      - Only SMPL pixel  →  smpl_alpha × smpl  + (1-smpl_alpha) × white
+      - Overlapping      →  0.5 × soma  +  0.5 × smpl
+    An error chart panel (MPJPE / Root Err / Pelvis ΔY) is appended below.
+    """
+    # Align both models to SOMA frame-0 centroid (shared world frame).
+    offset = soma_vertices[0].mean(axis=0, keepdims=True)
+    soma_v = soma_vertices - offset
+    smpl_v = smpl_vertices - offset
+
+    soma_ground_y = float(soma_v[0][:, 1].min())
+    smpl_ground_y = float(smpl_v[0][:, 1].min())
+    combined_ground_y = min(soma_ground_y, smpl_ground_y)
+
+    # Shared cameras derived from the combined frame-0 bounding box.
+    all_verts0 = np.concatenate([soma_v[0], smpl_v[0]], axis=0)
+    shared_cams = [_cam_from_dir(all_verts0, vdir, up) for _, vdir, up in _VIEWS]
+
+    light = np.array([0.0, -0.5, -1.0], dtype=np.float32)
+    renderer = MeshRenderer(image_size=image_size, light_intensity=5)
+
+    ground_mesh = _make_ground_plane_pyrender_mesh(
+        renderer.pyrender, combined_ground_y, size=5.0, grid_n=20
+    )
+
+    render_kw = dict(light_dir=light, metallic=0.0, roughness=0.5,
+                     base_color_factor=[0.9, 0.9, 0.9, 1.0])
+    bg = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    THRESH = 240.0  # pixel value below which we consider it foreground (not white bg)
+
+    err_seqs = {
+        "MPJPE":      error_metrics["mpjpe_mm"],
+        "Root Err":   error_metrics["root_err_mm"],
+        "Pelvis ΔY":  error_metrics["pelvis_height_err_mm"],
+        "Chamfer":    error_metrics["chamfer_mm"],
+    }
+    err_colors = {
+        "MPJPE":     (220, 60, 60),
+        "Root Err":  (60, 120, 220),
+        "Pelvis ΔY": (60, 180, 60),
+        "Chamfer":   (160, 60, 200),
+    }
+    # Color swatches for each mesh model (BGR→PIL-RGB order)
+    model_legend = [
+        ("SOMA  (orange)", (250, 166, 38)),
+        ("SMPL  (blue)",   (38,  89, 242)),
+    ]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = imageio.get_writer(str(out_path), fps=fps)
+
+    T = len(soma_vertices)
+    for t in range(T):
+        panels = []  # Will hold each view as (H, W, 3)
+        for vi, (vname, _, _) in enumerate(_VIEWS):
+            cam = shared_cams[vi]
+
+            # ── SOMA (orange) on white bg ────────────────────────────────────
+            renderer.setup_mesh(faces=soma_faces, mesh_color=(0.98, 0.65, 0.15, 1.0),
+                                 cam_pose=cam, **render_kw)
+            gn = renderer.scene.add(ground_mesh)
+            img_s = renderer.render_frame(soma_v[t]).astype(np.float32)
+            renderer.scene.remove_node(gn)
+
+            # ── SMPL (blue) on white bg ──────────────────────────────────────
+            renderer.setup_mesh(faces=smpl_faces, mesh_color=(0.15, 0.35, 0.95, 1.0),
+                                 cam_pose=cam, **render_kw)
+            gn = renderer.scene.add(ground_mesh)
+            img_sm = renderer.render_frame(smpl_v[t]).astype(np.float32)
+            renderer.scene.remove_node(gn)
+
+            # ── Alpha composite ──────────────────────────────────────────────
+            mask_s  = (img_s  < THRESH).any(axis=-1)   # foreground in SOMA render
+            mask_sm = (img_sm < THRESH).any(axis=-1)   # foreground in SMPL render
+
+            overlay = np.full_like(img_s, 255.0)
+            only_s  = mask_s  & ~mask_sm
+            only_sm = ~mask_s & mask_sm
+            both    = mask_s  & mask_sm
+            overlay[only_s]  = soma_alpha * img_s[only_s]  + (1 - soma_alpha) * bg
+            overlay[only_sm] = smpl_alpha * img_sm[only_sm] + (1 - smpl_alpha) * bg
+            overlay[both]    = 0.5 * img_s[both]  + 0.5 * img_sm[both]
+            overlay = np.clip(overlay, 0, 255).astype(np.uint8)
+
+            # Stamp view-name + per-frame MPJPE label
+            mpjpe_t = float(error_metrics["mpjpe_mm"][min(t, len(error_metrics["mpjpe_mm"]) - 1)])
+            overlay = _label_overlay_view(overlay, vname, mpjpe_t)
+            panels.append(overlay)
+
+        # ── Layout: [Front | Side | Top] [Error Chart]  (all same height = image_size)
+        row = np.concatenate(panels, axis=1)          # (H, 3*W, 3)
+        chart = _draw_error_chart(
+            err_seqs, t, image_size, image_size,      # chart same height as each view
+            colors=err_colors, model_legend=model_legend,
+        )
+        frame_img = np.concatenate([row, chart], axis=1)   # (H, 4*W, 3)
+
+        writer.append_data(frame_img[..., ::-1])
+
+    writer.close()
+    renderer.delete()
+    print(f"Saved overlay video : {out_path}")
 
 
 def render_multiview_video(
@@ -1104,6 +1458,59 @@ def main() -> None:
         soma.faces.cpu().numpy(),
         smpl_verts_np,
         smpl_model.faces,
+        image_size=args.image_size,
+        fps=fps,
+    )
+
+    # ── Overlay + error-metric video ─────────────────────────────────────────
+    print("Computing per-frame joint position errors...")
+
+    # SOMA FK world joint positions via standard BVH FK (raw absolute-local rotations).
+    # Must use soma_pose_mat (not the T-pose-relative soma_world_rot) so the
+    # accumulated world rotation correctly orients each bone offset vector.
+    unit_scale = Unit.CENTIMETERS.meters_per_unit
+    soma_offsets_m = bvh.offsets[1:] * unit_scale         # (77, 3) in metres
+    soma_world_pos = fk_world_positions(
+        soma_pose_mat,                    # (T, 77, 3, 3) raw BVH absolute-local rotations
+        soma_offsets_m,
+        source_parent_ids,
+        soma_transl.cpu().numpy(),        # (T, 3) in metres
+    )  # (T, 77, 3)
+
+    # SMPL kinematic joint positions from vertices via J_regressor
+    J_reg = smpl_model.J_regressor.cpu().numpy()          # (24, V_smpl)
+    smpl_joint_pos = np.einsum("jv,tvd->tjd", J_reg, smpl_verts_np)  # (T, 24, 3)
+
+    error_metrics = compute_per_frame_errors(
+        soma_world_pos,
+        bvh.joint_names[1:],
+        smpl_joint_pos,
+    )
+
+    # Chamfer distance: root-aligned bidirectional mesh surface error
+    # soma_world_pos[:, 0] = Hips world pos;  smpl_joint_pos[:, 0] = Pelvis world pos
+    print("  Computing Chamfer distance (mesh surface error)...")
+    chamfer_mm = compute_chamfer_distance(
+        soma_verts_np,
+        smpl_verts_np,
+        soma_world_pos[:, 0],   # SOMA Hips
+        smpl_joint_pos[:, 0],   # SMPL Pelvis
+    )
+    error_metrics["chamfer_mm"] = chamfer_mm
+
+    print(f"  Mean MPJPE           : {error_metrics['mpjpe_mm'].mean():.1f} mm")
+    print(f"  Mean root error      : {error_metrics['root_err_mm'].mean():.1f} mm")
+    print(f"  Mean pelvis ΔY       : {error_metrics['pelvis_height_err_mm'].mean():.1f} mm")
+    print(f"  Mean Chamfer dist    : {chamfer_mm.mean():.1f} mm")
+
+    overlay_path = output_dir / f"{stem}_overlay.mp4"
+    render_overlay_video(
+        overlay_path,
+        soma_verts_np,
+        soma.faces.cpu().numpy(),
+        smpl_verts_np,
+        smpl_model.faces,
+        error_metrics=error_metrics,
         image_size=args.image_size,
         fps=fps,
     )

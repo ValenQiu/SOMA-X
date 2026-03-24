@@ -168,7 +168,7 @@ def main():
     )
 
     if device == "cuda":
-        torch.cuda.synchronize()
+    torch.cuda.synchronize()
     t0 = time.perf_counter()
 
     all_rotations = []
@@ -197,7 +197,7 @@ def main():
         all_errors.append(result["per_vertex_error"].cpu())
 
     if device == "cuda":
-        torch.cuda.synchronize()
+    torch.cuda.synchronize()
     dt = time.perf_counter() - t0
 
     rotations = torch.cat(all_rotations, dim=0)
