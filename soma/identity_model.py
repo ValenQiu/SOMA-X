@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -12,6 +13,12 @@ import trimesh
 from .geometry.barycentric_interp import BarycentricInterpolator
 from .geometry.laplacian import LaplacianMesh
 from .units import Unit
+
+
+def _ensure_chumpy_inspect_compat():
+    """Restore the legacy inspect API that chumpy still imports on newer Python."""
+    if not hasattr(inspect, "getargspec"):
+        inspect.getargspec = inspect.getfullargspec
 
 
 class CoordAxis:
@@ -358,6 +365,7 @@ class SMPLIdentityModel(BaseIdentityModel):
         }
         super().__init__(data_root, low_lod, device, **kwargs)
 
+        _ensure_chumpy_inspect_compat()
         try:
             import smplx
         except ImportError as e:

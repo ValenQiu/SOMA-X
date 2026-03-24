@@ -75,11 +75,27 @@ def main():
         default=5e-3,
         help="Learning rate for autograd FK (default: 5e-3).",
     )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cuda", "cpu"),
+        default="auto",
+        help="Execution device (default: auto).",
+    )
     parser.add_argument("--no-render", action="store_true", help="Skip video rendering.")
     add_npz_args(parser)
     args = parser.parse_args()
 
-    device = "cuda"
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device = args.device
+
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "Requested `--device cuda`, but no CUDA GPU is available. Use `--device cpu` instead."
+        )
+
+    print(f"Using device: {device}")
     data_root = repo_root / "assets"
 
     # --- Load SMPL animation ---
@@ -151,7 +167,8 @@ def main():
         autograd_lr=args.autograd_lr,
     )
 
-    torch.cuda.synchronize()
+    if device == "cuda":
+        torch.cuda.synchronize()
     t0 = time.perf_counter()
 
     all_rotations = []
@@ -179,7 +196,8 @@ def main():
         all_root_transl.append(result["root_translation"].cpu())
         all_errors.append(result["per_vertex_error"].cpu())
 
-    torch.cuda.synchronize()
+    if device == "cuda":
+        torch.cuda.synchronize()
     dt = time.perf_counter() - t0
 
     rotations = torch.cat(all_rotations, dim=0)
